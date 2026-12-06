@@ -14,7 +14,10 @@ out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 out.mkdir(parents=True, exist_ok=True)
 cfg = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
 label = cfg.get("label", "")
-h = int(cfg.get("knobs", {}).get("hTenths", 4))
+knobs = cfg.get("knobs", {})
+h = int(knobs.get("hTenths", 4))
+fifo = bool(knobs.get("fifo", False))
+cap_val = ((1 if fifo else 0) << 8) | (h & 0xFF)
 
 TABLE2 = {2: 941, 4: 840, 6: 748, 8: 664, 10: 589}   # 表 2，二值源，W = 1024
 if h not in TABLE2:
@@ -80,7 +83,7 @@ import Rng::*;
 
 (* synthesize *)
 module mkRng@L@Tb(Empty);
-  RngIfc#(8, 32, @H@) d <- mkRng(RngCfg { none: ? });
+  RngIfc#(8, 32, @H@) d <- mkRng(RngCfg { fifo: @FIFO@ });
 
   // drive 写、命令序列读：用 ConfigReg，两边才排得出先后（否则 G0010）
   Reg#(UInt#(32)) cyc     <- mkConfigReg(0);
@@ -135,6 +138,22 @@ module mkRng@L@Tb(Empty);
   endseq;
 
   Stmt test = seq
+    rdReg(8'hF4);
+    action if (rd != 32'h0600_0019) begin $display("FAIL arch_id=%08h", rd); bad <= True; end endaction
+    rdReg(8'hF8);
+    action if (rd != 32'h@CAP@) begin $display("FAIL cap=%08h", rd); bad <= True; end endaction
+    rdReg(8'hFC);
+    action if (rd != 32'h0001_0000) begin $display("FAIL ver=%08h", rd); bad <= True; end endaction
+
+    wrReg(8'h00, 2);
+    wrReg(8'h14, 1);
+    delay(2);
+    action if (!d.irq) begin $display("FAIL irq_set did not raise irq"); bad <= True; end endaction
+    wrReg(8'h18, 1);
+    delay(2);
+    action if (d.irq) begin $display("FAIL irq_clr did not clear irq"); bad <= True; end endaction
+    wrReg(8'h00, 0);
+
     rdReg(8'h0C);
     action
       if (rd[15:0] != @RCT@ || rd[31:16] != @APT@) begin
@@ -207,6 +226,7 @@ module mkRng@L@Tb(Empty);
       end
       if (wrong) bad <= True;
     endaction
+    @FIFO_TEST@
 
     // 不看状态、每拍都读 data：没字时的读不许算取走，否则每个字一攒好就被前一拍的空读丢掉
     action t0 <= cyc; n <= 0; w0 <= 0; endaction
@@ -297,7 +317,20 @@ endmodule
 endpackage
 '''
 
+fifo_test = """
+    delay(500);
+    rdReg(8'h10);
+    action
+      if (rd[2:0] < 2 || rd[3] != 0) begin
+        $display("FAIL fifo_sts=%08h", rd); bad <= True;
+      end
+    endaction
+""" if fifo else ""
+
 txt = (TEMPLATE.replace("@L@", label).replace("@H@", str(h))
+       .replace("@FIFO@", "True" if fifo else "False")
+       .replace("@CAP@", f"{cap_val:08X}")
+       .replace("@FIFO_TEST@", fifo_test)
        .replace("@RCT@", str(RCT)).replace("@APT@", str(APT))
        .replace("@SEED@", f"{seed:08X}").replace("@TAPS@", f"{TAPS:08X}")
        .replace("@LIMIT@", "60000").replace("@VERDICT@", verdict))

@@ -1,15 +1,12 @@
 package Rng;
 
-// 二值噪声源（引脚上一拍一位）→ SP 800-90B 第 4.4 节两项持续健康测试 → von Neumann 去偏 → 32 位字。
-// 截止值在 RngHealth（BH）里按清单的熵估计算好。使能后先跑满一个 1024 位的窗口（4.3 第 4 条），
-// 这期间的样本不出；任何一项测试报错就停止出字、置标志，软件把 en 清零再置一才重跑（4.3 第 2、5 条）。
-
+import FIFOF::*;
 import RegIf::*;
 import RngRegs::*;
 import RngHealth::*;
 
 typedef struct {
-  Bit#(0) none;
+  Bool fifo;
 } RngCfg;
 
 interface RngPins;
@@ -25,16 +22,21 @@ endinterface
 
 module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
     provisos (Mul#(TDiv#(dw, 8), 8, dw), Add#(_a, 8, aw), Add#(_b, 1, dw),
-              Add#(_c, 16, dw), Add#(_d, 32, dw));
+              Add#(_c, 16, dw), Add#(_d, 32, dw), Add#(_e, 3, dw));
 
-  RngRegsIfc#(aw, dw) r <- mkRngRegs;
+  RngRegsIfc#(aw, dw) r <- mkRngRegs(RngRegsCfg { fifo: cfg.fifo });
 
   Integer rctC = rctCutoff(valueOf(hTenths));
   Integer aptC = aptCutoff(valueOf(hTenths));
 
   Wire#(Bit#(1)) noiseIn <- mkBypassWire;
-  // 读走一个字的脉冲在总线方法之后才有，而引擎要在它之前读寄存器：隔一拍，由 CReg 递过去
-  Reg#(Bool) take[2] <- mkCReg(2, False);
+  Reg#(Bool) take[2]  <- mkCReg(2, False);
+  Reg#(Bool) swSet[2] <- mkCReg(2, False);
+  Reg#(Bool) swClr[2] <- mkCReg(2, False);
+
+  FIFOF#(Bit#(32)) fifo <- mkUGSizedFIFOF(4);
+  Reg#(Bit#(3))    fCnt <- mkReg(0);
+  Wire#(Bit#(32))  fifoHead <- mkDWire(0);
 
   Reg#(Bool)            prevEn <- mkReg(False);
   Reg#(Bool)            first  <- mkReg(True);
@@ -50,15 +52,19 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
   Reg#(Bit#(32))        word   <- mkReg(0);
   Reg#(UInt#(6))        nbits  <- mkReg(0);
   Reg#(Bool)            valid  <- mkReg(False);
+  Reg#(Bool)            swIrq  <- mkReg(False);
 
-  // 刚被读走的那一拍 valid 还没清，这里先盖掉，背靠背两次读不会拿到同一个字
-  Bool offer = valid && !take[0];
-  // mark 写 CReg 的 1 口，排在 step 之后，不能再读 step 写的 valid；这一拍摆没摆字由 show 递过去
+  Bool offer = (cfg.fifo ? fifo.notEmpty : valid) && !take[0];
   PulseWire offered <- mkPulseWire;
 
-  // 读 data 只在那一拍确实有字摆着时才算取走：没字时读出 0，脉冲不许把下一拍才攒好的字丢掉
+  rule drive_fifo_head (cfg.fifo && fifo.notEmpty);
+    fifoHead <= fifo.first;
+  endrule
+
   rule mark;
     if (r.data_rd && offered) take[1] <= True;
+    if (r.irq_set_wr && r.irq_set_wr_val == 1) swSet[1] <= True;
+    if (r.irq_clr_wr && r.irq_clr_wr_val == 1) swClr[1] <= True;
   endrule
 
   rule step;
@@ -79,14 +85,14 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
     Bit#(32)        nWord  = word;
     UInt#(6)        nBits  = nbits;
     Bool            nValid = valid;
+    Bool            doEnq  = False;
 
-    if (take[0] && valid) begin nValid = False; nBits = 0; end
+    if (!cfg.fifo && take[0] && valid) begin nValid = False; nBits = 0; end
 
     if (rise) begin
       nFirst = True; nAI = 0; nRctF = False; nAptF = False; nReady = False;
       nHalf = tagged Invalid; nBits = 0; nValid = False;
     end else if (en) begin
-      // 重复计数测试（4.4.1）：计数饱和在截止值，不回绕
       if (first) begin
         nRA = x; nRB = 1; nFirst = False;
       end else if (x == rA) begin
@@ -96,7 +102,6 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
         nRA = x; nRB = 1;
       end
 
-      // 自适应比例测试（4.4.2），窗口 1024
       if (aI == 0) begin
         nAA = x; nAB = 1; nAI = 1;
       end else begin
@@ -104,7 +109,6 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
         if (b >= fromInteger(aptC)) nAptF = True;
         nAB = b;
         if (aI == 1023) begin
-          // 二值源的扩展：补集个数也不许到截止值
           if (1024 - b >= fromInteger(aptC)) nAptF = True;
           nAI = 0;
           if (!rctF && !aptF && !nRctF && !nAptF) nReady = True;
@@ -112,21 +116,40 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
           nAI = aI + 1;
       end
 
-      // 去偏与出字：开机测试过了、没有报错、手上没有等着取的字才收
-      if (ready && !nRctF && !nAptF && !nValid) begin
+      Bool canCollect = ready && !nRctF && !nAptF && (cfg.fifo ? fifo.notFull : !nValid);
+      if (canCollect) begin
         if (half matches tagged Valid .h) begin
           if (h != x) begin
             nWord = {word[30:0], h};
-            if (nbits == 31) begin nValid = True; nBits = 0; end
-            else nBits = nbits + 1;
+            if (nbits == 31) begin
+              nBits = 0;
+              if (cfg.fifo) doEnq = True;
+              else nValid = True;
+            end else nBits = nbits + 1;
           end
           nHalf = tagged Invalid;
         end else
           nHalf = tagged Valid x;
       end
-      // 报错就不出字，已经攒好的那一个也不交（4.3 第 2 条）
       if (nRctF || nAptF) nValid = False;
     end
+
+    if (cfg.fifo) begin
+      if (rise || nRctF || nAptF) begin
+        fifo.clear;
+        fCnt <= 0;
+      end else begin
+        Bool doDeq = take[0] && fifo.notEmpty;
+        if (doDeq) fifo.deq;
+        if (doEnq) fifo.enq(nWord);
+        if (doEnq && !doDeq) fCnt <= fCnt + 1;
+        else if (!doEnq && doDeq) fCnt <= fCnt - 1;
+      end
+    end
+
+    swIrq <= (swIrq && !swClr[0]) || swSet[0];
+    swSet[0] <= False;
+    swClr[0] <= False;
 
     prevEn <= en;
     take[0] <= False;
@@ -136,15 +159,24 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
     half <= nHalf; word <= nWord; nbits <= nBits; valid <= nValid;
   endrule
 
+  Bit#(8) h8 = fromInteger(valueOf(hTenths));
   rule show;
     if (offer) offered.send;
     r.status_valid_in(offer ? 1 : 0);
     r.status_ready_in(ready ? 1 : 0);
     r.status_rctfail_in(rctF ? 1 : 0);
     r.status_aptfail_in(aptF ? 1 : 0);
-    r.data_in(offer ? word : 0);
+    r.data_in(offer ? (cfg.fifo ? fifoHead : word) : 0);
     r.cutoff_rct_in(fromInteger(rctC));
     r.cutoff_apt_in(fromInteger(aptC));
+    r.arch_id_in(32'h0600_0019);
+    r.cap_in({ 23'h0, pack(cfg.fifo), h8 });
+    r.version_in(32'h0001_0000);
+    if (cfg.fifo) begin
+      r.fifo_sts_count_in(fCnt);
+      r.fifo_sts_empty_in(pack(!fifo.notEmpty));
+      r.fifo_sts_full_in(pack(!fifo.notFull));
+    end
   endrule
 
   interface regs = r.regs;
@@ -153,7 +185,7 @@ module mkRng#(RngCfg cfg)(RngIfc#(aw, dw, hTenths))
       noiseIn <= b;
     endmethod
   endinterface
-  method Bool irq = r.ctrl_ien == 1 && (offer || rctF || aptF);
+  method Bool irq = r.ctrl_ien == 1 && (offer || rctF || aptF || swIrq);
 endmodule
 
 endpackage
